@@ -1,0 +1,182 @@
+
+pacman::p_load(tidyverse, lubridate, writexl)
+
+# ============================
+# Arquivos
+# ============================
+den2023_path <- "C:/Relatorios DC e Nowcasting/DC e Nowcasting_CSVs/Dengue/DENGUE2023.csv"
+den2024_path <- "C:/Relatorios DC e Nowcasting/DC e Nowcasting_CSVs/Dengue/DENGUE2024_1.csv"
+
+den2023 <- readr::read_csv2(den2023_path, show_col_types = FALSE)
+den2024 <- readr::read_csv2(den2024_path, show_col_types = FALSE)
+
+# ============================
+# Mapeamento de UF
+# ============================
+map_uf <- c(
+  `11`="RO", `12`="AC", `13`="AM", `14`="RR", `15`="PA", `16`="AP", `17`="TO",
+  `21`="MA", `22`="PI", `23`="CE", `24`="RN", `25`="PB", `26`="PE", `27`="AL", `28`="SE", `29`="BA",
+  `31`="MG", `32`="ES", `33`="RJ", `35`="SP",
+  `41`="PR", `42`="SC", `43`="RS",
+  `50`="MS", `51`="MT", `52`="GO", `53`="DF"
+)
+
+uf_ordem <- c("RO","AC","AM","RR","PA","AP","TO",
+              "MA","PI","CE","RN","PB","PE","AL","SE","BA",
+              "MG","ES","RJ","SP",
+              "PR","SC","RS",
+              "MS","MT","GO","DF")
+
+
+gera_tabela_faixa <- function(df) {
+
+  faixas_niveis <- c(
+    "<1 Ano","01 a 04","05 a 09","10 a 14","15-19",
+    "20-39","40-59","60-64","65-69","70-79","80 e +"
+  )
+
+
+  if ("DT_DIGITA" %in% names(df) && !inherits(df$DT_DIGITA, "Date")) {
+    df <- df %>%
+      mutate(
+        DT_DIGITA = case_when(
+          str_detect(as.character(DT_DIGITA), "/") ~ as.Date(DT_DIGITA, format = "%d/%m/%Y"),
+          TRUE ~ suppressWarnings(as.Date(DT_DIGITA))
+        )
+      )
+  }
+
+  data_banco <- if ("DT_DIGITA" %in% names(df)) {
+    suppressWarnings(max(df$DT_DIGITA, na.rm = TRUE))
+  } else {
+    NA_Date_
+  }
+
+  df <- df %>%
+    mutate(CLASSI_FIN_chr = str_trim(as.character(CLASSI_FIN))) %>%
+    filter(CLASSI_FIN_chr %in% c("5", "5.0"))
+
+  df <- df %>%
+    mutate(
+      UF = map_uf[as.character(SG_UF)],
+      NU_raw = as.numeric(NU_IDADE_N),
+
+
+      NU_corr = case_when(
+        !is.na(NU_raw) & NU_raw < 1000 ~ 4000 + NU_raw,
+        TRUE ~ NU_raw
+      ),
+
+      idade_anos = case_when(
+        NU_corr >= 4000 & NU_corr < 5000 ~ NU_corr - 4000,                  # anos
+        NU_corr >= 3000 & NU_corr < 4000 ~ (NU_corr - 3000) / 12,           # meses
+        NU_corr >= 2000 & NU_corr < 3000 ~ (NU_corr - 2000) / 365.25,       # dias
+        NU_corr >= 1000 & NU_corr < 2000 ~ (NU_corr - 1000) / (24*365.25),  # horas
+        TRUE ~ NA_real_
+      ),
+
+      faixa = case_when(
+        idade_anos < 1                         ~ "<1 Ano",
+        idade_anos >= 1  & idade_anos <= 4     ~ "01 a 04",
+        idade_anos >= 5  & idade_anos <= 9     ~ "05 a 09",
+        idade_anos >= 10 & idade_anos <= 14    ~ "10 a 14",
+        idade_anos >= 15 & idade_anos <= 19    ~ "15-19",
+        idade_anos >= 20 & idade_anos <= 39    ~ "20-39",
+        idade_anos >= 40 & idade_anos <= 59    ~ "40-59",
+        idade_anos >= 60 & idade_anos <= 64    ~ "60-64",
+        idade_anos >= 65 & idade_anos <= 69    ~ "65-69",
+        idade_anos >= 70 & idade_anos <= 79    ~ "70-79",
+        idade_anos >= 80                       ~ "80 e +",
+        TRUE ~ NA_character_
+      ),
+      faixa = factor(faixa, levels = faixas_niveis)
+    )
+
+  
+  base <- df %>%
+    filter(!is.na(faixa), !is.na(UF)) %>%
+    select(faixa, UF, CS_SEXO)
+  
+  if (nrow(base) == 0) {
+    final <- tibble(`Faixa Etária` = c(faixas_niveis, "Total"))
+    if (!is.na(data_banco) && is.finite(data_banco)) {
+      final <- bind_rows(
+        final,
+        tibble(`Faixa Etária` = paste0("Data do banco: ", format(data_banco, "%d/%m/%Y")))
+      )
+    }
+    return(final)
+  }
+  
+  # ---- Por UF ----
+  tab_uf <- base %>%
+    group_by(faixa, UF) %>%
+    summarise(
+      Masculino = sum(CS_SEXO == "M", na.rm = TRUE),
+      Total     = n(),
+      .groups   = "drop"
+    ) %>%
+    tidyr::pivot_wider(
+      names_from  = UF,
+      values_from = c(Masculino, Total),
+      names_glue  = "{UF}_{.value}",
+      values_fill = 0
+    )
+  
+  # ---- Brasil ----
+  tab_brasil <- base %>%
+    group_by(faixa) %>%
+    summarise(
+      Brasil_Masculino = sum(CS_SEXO == "M", na.rm = TRUE),
+      Brasil_Total     = n(),
+      .groups          = "drop"
+    )
+  
+  final <- tab_brasil %>%
+    left_join(tab_uf, by = "faixa") %>%
+    arrange(faixa)
+  
+  cols_uf <- as.vector(rbind(
+    paste0(uf_ordem, "_Masculino"),
+    paste0(uf_ordem, "_Total")
+  ))
+  cols_uf <- cols_uf[cols_uf %in% names(final)]
+  
+  final <- final %>%
+    rename(`Faixa Etária` = faixa) %>%
+    select(`Faixa Etária`, Brasil_Masculino, Brasil_Total, all_of(cols_uf))
+  
+  # ---- Total ----
+  linha_total <- final %>%
+    summarise(across(where(is.numeric), ~ sum(.x, na.rm = TRUE))) %>%
+    mutate(`Faixa Etária` = "Total") %>%
+    select(`Faixa Etária`, everything())
+  
+  final <- bind_rows(final, linha_total)
+  
+  if (!is.na(data_banco) && is.finite(data_banco)) {
+    rodape <- tibble(`Faixa Etária` = paste0("Data do banco: ", format(data_banco, "%d/%m/%Y")))
+    for (nm in setdiff(names(final), "Faixa Etária")) {
+      rodape[[nm]] <- NA_real_
+    }
+    final <- bind_rows(final, rodape)
+  }
+  
+  final
+}
+
+# ============================
+# Tabelas 2023 e 2024
+# ============================
+tab2023 <- gera_tabela_faixa(den2023)
+tab2024 <- gera_tabela_faixa(den2024)
+
+out_xlsx <- "C:/Banco Dengue/Casos_2023_2024.xlsx"
+
+writexl::write_xlsx(
+  list("2023" = tab2023,
+       "2024" = tab2024),
+  path = out_xlsx
+)
+
+
